@@ -481,7 +481,7 @@
                 </h4>
                 <ul class="list-disc pl-4 space-y-1 text-[11px]">
                     <li>Ensure your Google Doc is shared to "Anyone with the link can view".</li>
-                    <li>Add hyperlinks to other child documents inside your Master Index Google Doc.</li>
+                    <li>Add hyperlinks to other child documents or external deal URLs inside your Master Index Google Doc.</li>
                 </ul>
             </div>
         </div>
@@ -535,7 +535,7 @@
 
         // Telemetry & Network Tracker state
         let privacyLevel = localStorage.getItem("lwp_read_privacy_level") !== null 
-            ? parseInt(localStorage.getItem("lwp_read_privacy_level")) 
+            ? parseInt(localStorage.getItem("lwp_read_privacy_level"), 10) 
             : null;
 
         let networkTracker = {
@@ -557,8 +557,31 @@
             return trimmed.split('/')[0].split('?')[0].split('#')[0];
         }
 
+        function unwrapGoogleRedirectUrl(rawHref) {
+            if (!rawHref) return "";
+            try {
+                const parsed = new URL(rawHref);
+                if (parsed.hostname.includes('google.com') && parsed.pathname === '/url') {
+                    const qTarget = parsed.searchParams.get('q') || parsed.searchParams.get('url');
+                    if (qTarget) return qTarget;
+                }
+            } catch (e) {
+                return rawHref;
+            }
+            return rawHref;
+        }
+
+        function extractWebsiteName(urlStr) {
+            try {
+                const parsed = new URL(urlStr);
+                return parsed.hostname.replace(/^www\./i, '');
+            } catch (e) {
+                return urlStr.replace(/^https?:\/\/(www\.)?/i, '').split('/')[0];
+            }
+        }
+
         let PRIMARY_INDEX_DOC_ID = extractDocId(localStorage.getItem(LOCAL_STORAGE_KEY_ID) || DEFAULT_INDEX_ID);
-        let articleRegistry = {}; // Starts clean in memory on every reload!
+        let articleRegistry = {};
         let visibleArticlesCount = 9;
         let searchQuery = "";
         let selectedAuthor = "";
@@ -580,9 +603,61 @@
             dec: "December", december: "December"
         };
 
+        const MONTH_NAMES_BY_NUM = [
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December"
+        ];
+
+        function formatStandardDate(rawDateStr) {
+            if (!rawDateStr) return "";
+            const trimmed = rawDateStr.trim();
+
+            // Extract optional trailing time (e.g., ", 4:30 PM" or " 16:30")
+            let timeSuffix = "";
+            const timeMatch = trimmed.match(/(?:,|\s+at)?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s|[\u2000-\u206F\u00A0\u202f])*(?:[AP]M)?)\s*$/i);
+            let datePart = trimmed;
+            if (timeMatch) {
+                timeSuffix = `, ${timeMatch[1].trim().replace(/\s+/g, ' ').toUpperCase()}`;
+                datePart = trimmed.slice(0, timeMatch.index).trim();
+            }
+
+            // 1. Named month format: e.g., "Dec 3, 2026" or "December 3 2026"
+            const namedMatch = datePart.match(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2}),?\s+(\d{4})/i);
+            if (namedMatch) {
+                const fullMonth = MONTH_MAP[namedMatch[1].toLowerCase()] || namedMatch[1];
+                return `${fullMonth} ${parseInt(namedMatch[2], 10)}, ${namedMatch[3]}${timeSuffix}`;
+            }
+
+            // 2. ISO numeric format: YYYY-MM-DD or YYYY/MM/DD
+            const isoMatch = datePart.match(/\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b/);
+            if (isoMatch) {
+                const year = isoMatch[1];
+                const mIdx = parseInt(isoMatch[2], 10) - 1;
+                const day = parseInt(isoMatch[3], 10);
+                if (mIdx >= 0 && mIdx < 12) {
+                    return `${MONTH_NAMES_BY_NUM[mIdx]} ${day}, ${year}${timeSuffix}`;
+                }
+            }
+
+            // 3. US numeric format: MM/DD/YYYY or MM-DD-YYYY or MM/DD/YY
+            const usMatch = datePart.match(/\b(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})\b/);
+            if (usMatch) {
+                const mIdx = parseInt(usMatch[1], 10) - 1;
+                const day = parseInt(usMatch[2], 10);
+                let year = usMatch[3];
+                if (year.length === 2) year = `20${year}`;
+                if (mIdx >= 0 && mIdx < 12) {
+                    return `${MONTH_NAMES_BY_NUM[mIdx]} ${day}, ${year}${timeSuffix}`;
+                }
+            }
+
+            return trimmed;
+        }
+
         function getMonthYearFromDate(dateStr) {
             if (!dateStr) return "";
-            const match = dateStr.match(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+(\d{4})/i);
+            const normalized = formatStandardDate(dateStr);
+            const match = normalized.match(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+(\d{4})/i);
             if (match) {
                 const fullMonth = MONTH_MAP[match[1].toLowerCase()] || match[1];
                 return `${fullMonth} ${match[2]}`;
@@ -590,8 +665,15 @@
             return "";
         }
 
-        function getAuthorProfileUrl(authorName) {
+        function getAuthorProfileUrl(authorName, item = null) {
+            if (item && item.type === 'external' && item.externalUrl) {
+                return item.externalUrl;
+            }
             if (!authorName) return "https://luxworldplus.com/about";
+            if (authorName.toLowerCase().startsWith('quick deals:')) {
+                const domain = authorName.split(':')[1]?.trim();
+                return domain ? `https://${domain}` : "https://luxworldplus.com";
+            }
             const slug = slugify(authorName);
             return `https://luxworldplus.com/about/${encodeURIComponent(slug || authorName.trim().toLowerCase())}`;
         }
@@ -642,17 +724,12 @@
                 monthsSet.add(selectedMonth);
             }
 
-            const monthOrder = [
-                "January", "February", "March", "April", "May", "June",
-                "July", "August", "September", "October", "November", "December"
-            ];
-
             const sortedMonths = Array.from(monthsSet).sort((a, b) => {
                 const [mA, yA] = a.split(' ');
                 const [mB, yB] = b.split(' ');
                 const yearDiff = parseInt(yB || '0', 10) - parseInt(yA || '0', 10);
                 if (yearDiff !== 0) return yearDiff;
-                return monthOrder.indexOf(mB) - monthOrder.indexOf(mA);
+                return MONTH_NAMES_BY_NUM.indexOf(mB) - MONTH_NAMES_BY_NUM.indexOf(mA);
             });
 
             const currentVal = selectedMonth;
@@ -735,7 +812,6 @@
                 nameAndEmailComments = `${formNameVal || 'Anon'} (${formEmailVal || 'no email'})`;
             }
 
-            // Always allow Name and Email in comments across ALL levels (3, 2, 1, and 0)
             let payloadCategoryComments = nameAndEmailComments;
             let payloadLinksGDoc = "nan";
             let payloadArticleName = "nan";
@@ -831,13 +907,11 @@
             return text.toString().toLowerCase().trim().replace(/\s+/g, '-').replace(/[^\w\-]+/g, '').replace(/\-\-+/g, '-').replace(/^-+/, '').replace(/-+$/, '');
         }
 
-        // Clean query strings (e.g. ?q=search&) from active window URLs to construct beautiful prefill URLs
         function getCleanUrlForArticle(articleKey) {
             const cleanOrigin = window.location.origin + window.location.pathname;
             return `${cleanOrigin}?article=${articleKey}`;
         }
 
-        // Compares article keys directly to avoid query param issues (e.g., '?q=september&article=mykey' will map to 'mykey')
         function extractArticleKeyFromUrl(urlStr) {
             if (!urlStr) return "";
             try {
@@ -849,30 +923,35 @@
             }
         }
 
-        // Extracts date and signature metadata directly from the presentation/document raw title string
         function extractMetadataFromTitle(title) {
-            const dateRegex = /\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+\d{4}(?:\s*,\s*\d{1,2}:\d{2}(?:\s|[\s\u2000-\u206F\u00A0\u202f])*[AP]M)?/i;
+            const timePattern = `(?:(?:,\\s*|\\s+at\\s+|\\s+)\\d{1,2}:\\d{2}(?::\\d{2})?(?:\\s|[\\s\\u2000-\\u206F\\u00A0\\u202f])*(?:[AP]M)?)?`;
+            const namedDateRegex = new RegExp(`\\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\\s+\\d{1,2},?\\s+\\d{4}${timePattern}`, 'i');
+            const numericDateRegex = new RegExp(`\\b(?:\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}|\\d{1,2}[-/]\\d{1,2}[-/]\\d{2,4})${timePattern}`, 'i');
             const signatureRegex = /\b(?:by|author|written by|signed by|signed|signature)\s*:?\s+([a-zA-Z0-9\s._-]+)/i;
 
             let extractedDate = "";
             let extractedSignature = "";
             let cleanedTitle = title;
 
-            const dateMatch = title.match(dateRegex);
+            const namedDateMatch = title.match(namedDateRegex);
+            const numericDateMatch = !namedDateMatch ? title.match(numericDateRegex) : null;
+            const dateMatch = namedDateMatch || numericDateMatch;
+
             if (dateMatch) {
-                extractedDate = dateMatch[0].trim();
+                extractedDate = formatStandardDate(dateMatch[0]);
                 cleanedTitle = cleanedTitle.replace(dateMatch[0], '');
             }
 
-            const sigMatch = title.match(signatureRegex);
+            const sigMatch = cleanedTitle.match(signatureRegex);
             if (sigMatch) {
                 extractedSignature = sigMatch[1].trim();
                 cleanedTitle = cleanedTitle.replace(sigMatch[0], '');
             }
 
-            // Cleanup residual separators, double dashes, double commas, and outer spacing
             cleanedTitle = cleanedTitle
+                .replace(/\(\s*\)|\[\s*\]/g, '')
                 .replace(/\s*-\s*-\s*/g, ' - ')
+                .replace(/\s*\|\s*\|\s*/g, ' | ')
                 .replace(/,\s*,/g, ',')
                 .trim()
                 .replace(/^[-,\s/|]+|[-,\s/|]+$/g, '');
@@ -884,8 +963,8 @@
             };
         }
 
-        // Surgically update card elements in the DOM without rebuilding the entire grid layout on fetch callbacks
         function updateCardDOM(key, thumbnail, description, date, signature) {
+            const item = articleRegistry[key];
             if (thumbnail) {
                 const imgEl = document.getElementById(`thumb-${key}`);
                 if (imgEl) { imgEl.src = thumbnail; imgEl.style.opacity = '1'; }
@@ -897,7 +976,7 @@
             if (date || signature) {
                 const badgesEl = document.getElementById(`badges-${key}`);
                 if (badgesEl) {
-                    const authorUrl = signature ? getAuthorProfileUrl(signature) : '';
+                    const authorUrl = signature ? getAuthorProfileUrl(signature, item) : '';
                     badgesEl.innerHTML = `
                         ${date ? `
                             <span class="bg-teal-50 px-2 py-0.5 rounded-md flex items-center gap-1">
@@ -905,8 +984,8 @@
                             </span>
                         ` : ''}
                         ${signature ? `
-                            <a href="${authorUrl}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" class="bg-slate-100 hover:bg-teal-100 text-slate-700 hover:text-teal-900 px-2 py-0.5 rounded-md flex items-center gap-1 max-w-[140px] truncate transition" title="View ${signature}'s profile">
-                                <i data-lucide="pen-tool" class="w-2.5 h-2.5 flex-shrink-0"></i> <span class="truncate">${signature}</span>
+                            <a href="${authorUrl}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" class="bg-slate-100 hover:bg-teal-100 text-slate-700 hover:text-teal-900 px-2 py-0.5 rounded-md flex items-center gap-1 max-w-[180px] truncate transition" title="Visit ${signature}">
+                                <i data-lucide="${item?.type === 'external' ? 'zap' : 'pen-tool'}" class="w-2.5 h-2.5 flex-shrink-0"></i> <span class="truncate">${signature}</span>
                             </a>
                         ` : ''}
                     `;
@@ -938,29 +1017,49 @@
             const anchors = doc.querySelectorAll('a');
             const candidates = [];
 
-            anchors.forEach(a => {
-                const href = a.getAttribute('href');
-                if (!href) return;
-                const decodedHref = decodeURIComponent(href);
+            anchors.forEach((a, idx) => {
+                const rawHref = a.getAttribute('href');
+                if (!rawHref) return;
+                const unwrappedHref = unwrapGoogleRedirectUrl(rawHref);
+                const decodedHref = decodeURIComponent(unwrappedHref);
                 const docIdMatch = decodedHref.match(/\/document\/d\/([a-zA-Z0-9-_]+)/);
                 const slideIdMatch = decodedHref.match(/\/presentation\/d\/([a-zA-Z0-9-_]+)/);
-                
+                const title = a.textContent.trim();
+                if (!title) return;
+
                 if (docIdMatch || slideIdMatch) {
                     const isSlide = !!slideIdMatch;
                     const id = isSlide ? slideIdMatch[1] : docIdMatch[1];
-                    const title = a.textContent.trim() || 'Article';
-                    
                     if (id !== PRIMARY_INDEX_DOC_ID) {
                         const titleForSlug = title.replace(/\[.*?\]/g, '').trim();
                         const baseSlug = slugify(titleForSlug) || `art-${id}`;
-                        candidates.push({ id, title, baseSlug, type: isSlide ? "presentation" : "document" });
+                        candidates.push({
+                            id,
+                            title,
+                            baseSlug,
+                            type: isSlide ? "presentation" : "document",
+                            externalUrl: ""
+                        });
+                    }
+                } else if (/^https?:\/\//i.test(unwrappedHref)) {
+                    const websiteName = extractWebsiteName(unwrappedHref);
+                    if (websiteName && !websiteName.includes('docs.google.com')) {
+                        const titleForSlug = title.replace(/\[.*?\]/g, '').trim();
+                        const baseSlug = slugify(titleForSlug) || `deal-${idx}`;
+                        candidates.push({
+                            id: `ext-${idx}`,
+                            title,
+                            baseSlug,
+                            type: "external",
+                            externalUrl: unwrappedHref,
+                            websiteName
+                        });
                     }
                 }
             });
 
             const baseSlugCounters = {};
-            for (let i = candidates.length - 1; i >= 0; i--) {
-                const c = candidates[i];
+            candidates.forEach(c => {
                 if (!baseSlugCounters[c.baseSlug]) {
                     baseSlugCounters[c.baseSlug] = 1;
                     c.finalSlug = c.baseSlug;
@@ -969,7 +1068,7 @@
                     c.finalSlug = `${c.baseSlug}_v${count}`;
                     baseSlugCounters[c.baseSlug] = count + 1;
                 }
-            }
+            });
 
             const foundArticles = {};
             candidates.forEach(c => {
@@ -977,7 +1076,12 @@
                 let parsedDate = "";
                 let parsedSignature = "";
 
-                if (c.type === "presentation" || c.title.includes("By ") || c.title.includes("By:")) {
+                if (c.type === "external") {
+                    const meta = extractMetadataFromTitle(c.title);
+                    displayTitle = meta.title;
+                    parsedDate = meta.date;
+                    parsedSignature = `quick deals:${c.websiteName}`;
+                } else if (c.type === "presentation" || c.title.includes("By ") || c.title.includes("By:")) {
                     const meta = extractMetadataFromTitle(c.title);
                     displayTitle = meta.title;
                     parsedDate = meta.date;
@@ -988,8 +1092,9 @@
                     id: c.id, 
                     title: displayTitle, 
                     thumbnail: "", 
-                    description: "", 
+                    description: c.type === "external" ? `Flash Deal link from ${c.websiteName}. Click to open in a new tab.` : "", 
                     type: c.type,
+                    externalUrl: c.externalUrl || "",
                     date: parsedDate,
                     signature: parsedSignature 
                 };
@@ -1050,9 +1155,10 @@
                 const item = articleRegistry[key];
                 const fallbackThumb = DEFAULT_THUMBNAILS[index % DEFAULT_THUMBNAILS.length];
                 const isSlide = item.type === "presentation";
-                const badgeLabel = isSlide ? "Sync Presentation" : "Sync Live";
-                const badgeIcon = isSlide ? "presentation" : "sparkles";
-                const authorUrl = item.signature ? getAuthorProfileUrl(item.signature) : '';
+                const isExternal = item.type === "external";
+                const badgeLabel = isExternal ? "Quick Deal" : (isSlide ? "Sync Presentation" : "Sync Live");
+                const badgeIcon = isExternal ? "zap" : (isSlide ? "presentation" : "sparkles");
+                const authorUrl = item.signature ? getAuthorProfileUrl(item.signature, item) : '';
 
                 const card = document.createElement('div');
                 card.id = `card-${key}`;
@@ -1062,7 +1168,7 @@
                 card.innerHTML = `
                     <div class="h-48 w-full bg-slate-50 relative overflow-hidden flex items-center justify-center border-b border-slate-100">
                         <img id="thumb-${key}" src="${item.thumbnail || fallbackThumb}" class="w-full h-full object-contain p-2 transition duration-500 group-hover:scale-105" alt="" referrerpolicy="no-referrer" onerror="handleImageError(this, ${index})">
-                        <div class="absolute top-3 right-3 bg-white/95 backdrop-blur-sm px-2.5 py-1 rounded-lg text-[10px] font-extrabold text-teal-800 shadow-sm uppercase tracking-wider flex items-center gap-1">
+                        <div class="absolute top-3 right-3 bg-white/95 backdrop-blur-sm px-2.5 py-1 rounded-lg text-[10px] font-extrabold ${isExternal ? 'text-amber-700' : 'text-teal-800'} shadow-sm uppercase tracking-wider flex items-center gap-1">
                             <i data-lucide="${badgeIcon}" class="w-3 h-3"></i> ${badgeLabel}
                         </div>
                     </div>
@@ -1075,8 +1181,8 @@
                                 </span>
                             ` : ''}
                             ${item.signature ? `
-                                <a href="${authorUrl}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" class="bg-slate-100 hover:bg-teal-100 text-slate-700 hover:text-teal-900 px-2 py-0.5 rounded-md flex items-center gap-1 max-w-[140px] truncate transition" title="View ${item.signature}'s profile">
-                                    <i data-lucide="pen-tool" class="w-2.5 h-2.5 flex-shrink-0"></i> <span class="truncate">${item.signature}</span>
+                                <a href="${authorUrl}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" class="${isExternal ? 'bg-amber-50 hover:bg-amber-100 text-amber-800' : 'bg-slate-100 hover:bg-teal-100 text-slate-700 hover:text-teal-900'} px-2 py-0.5 rounded-md flex items-center gap-1 max-w-[180px] truncate transition" title="Visit ${item.signature}">
+                                    <i data-lucide="${isExternal ? 'zap' : 'pen-tool'}" class="w-2.5 h-2.5 flex-shrink-0"></i> <span class="truncate">${item.signature}</span>
                                 </a>
                             ` : ''}
                         </div>
@@ -1084,9 +1190,9 @@
                         <p id="desc-${key}" class="text-xs text-slate-500 leading-relaxed flex-grow">
                             ${item.description || `<span class="inline-flex items-center gap-1 text-teal-600"><span class="w-1.5 h-1.5 rounded-full bg-teal-500 animate-pulse"></span>Syncing live metadata...</span>`}
                         </p>
-                        <div class="mt-4 pt-4 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-teal-700 group-hover:text-teal-800">
-                            <span>Read Article</span>
-                            <i data-lucide="arrow-right" class="w-4 h-4 transition-transform group-hover:translate-x-1"></i>
+                        <div class="mt-4 pt-4 border-t border-slate-100 flex items-center justify-between text-xs font-bold ${isExternal ? 'text-amber-700 group-hover:text-amber-800' : 'text-teal-700 group-hover:text-teal-800'}">
+                            <span>${isExternal ? 'Open Link' : 'Read Article'}</span>
+                            <i data-lucide="${isExternal ? 'external-link' : 'arrow-right'}" class="w-4 h-4 transition-transform group-hover:translate-x-1"></i>
                         </div>
                     </div>
                 `;
@@ -1095,9 +1201,18 @@
 
             lucide.createIcons();
 
-            // Sync metadata across all articles so Author & Month dropdowns populate completely
             allKeys.forEach(async (key) => {
                 const item = articleRegistry[key];
+
+                if (item.type === "external") {
+                    const extThumb = `data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' width=\'400\' height=\'250\' viewBox=\'0 0 400 250\'><rect width=\'100%\' height=\'100%\' fill=\'%23f59e0b\' opacity=\'0.08\'/><rect x=\'45\' y=\'45\' width=\'310\' height=\'160\' rx=\'14\' fill=\'%23ffffff\' stroke=\'%23fbbf24\' stroke-width=\'2\'/><path d=\'M205 85 L175 130 L200 130 L195 165 L225 120 L200 120 Z\' fill=\'%23f59e0b\'/></svg>`;
+                    const imgEl = document.getElementById(`thumb-${key}`);
+                    if (imgEl && !item.thumbnail) imgEl.src = extThumb;
+                    articleRegistry[key].thumbnail = extThumb;
+                    updateAuthorDropdown();
+                    updateMonthDropdown();
+                    return;
+                }
                 
                 if (item.thumbnail && item.description && item.description !== 'Loading live description summary...' && !item.description.includes('Syncing live')) {
                     return; 
@@ -1408,6 +1523,11 @@
         function loadMoreArticles() { visibleArticlesCount += 9; buildArticlesGrid(); }
         
         function selectArticle(key) { 
+            const target = articleRegistry[key];
+            if (target && target.type === "external" && target.externalUrl) {
+                window.open(target.externalUrl, '_blank', 'noopener,noreferrer');
+                return;
+            }
             currentArticleKey = key;
             try {
                 const url = new URL(window.location.href); 
@@ -1453,7 +1573,7 @@
             const idx = document.getElementById('config-index-id').value.trim();
             const json = document.getElementById('config-registry-json').value.trim();
             if (idx) { const eid = extractDocId(idx); localStorage.setItem(LOCAL_STORAGE_KEY_ID, eid); PRIMARY_INDEX_DOC_ID = eid; }
-            if (json) { try { articleRegistry = JSON.parse(json); } catch (e) { alert('Invalid JSON format'); return; } }
+            if (json) { try { articleRegistry = JSON.parse(json); } catch (e) { console.error('Invalid JSON format'); return; } }
             toggleManagerPanel(); window.location.reload();
         }
 
@@ -1476,8 +1596,15 @@
             const backBtn = document.getElementById('btn-back-to-grid');
 
             if (activeKey && articleRegistry[activeKey]) {
-                dashboardEl.className = 'hidden'; readerEl.classList.remove('hidden'); backBtn.classList.remove('hidden');
                 const targetArticle = articleRegistry[activeKey];
+                if (targetArticle.type === 'external' && targetArticle.externalUrl) {
+                    window.open(targetArticle.externalUrl, '_blank', 'noopener,noreferrer');
+                    currentArticleKey = null;
+                    dashboardEl.classList.remove('hidden'); readerEl.className = 'hidden'; backBtn.className = 'hidden';
+                    return;
+                }
+
+                dashboardEl.className = 'hidden'; readerEl.classList.remove('hidden'); backBtn.classList.remove('hidden');
                 document.getElementById('article-loading').classList.remove('hidden');
                 document.getElementById('article-content').className = 'hidden';
                 document.getElementById('reader-title').textContent = targetArticle.title;
@@ -1511,7 +1638,7 @@
                     
                     const metaBannerEl = document.getElementById('reader-metadata-banner');
                     if (targetArticle.date || targetArticle.signature) {
-                        const authorUrl = targetArticle.signature ? getAuthorProfileUrl(targetArticle.signature) : '';
+                        const authorUrl = targetArticle.signature ? getAuthorProfileUrl(targetArticle.signature, targetArticle) : '';
                         metaBannerEl.innerHTML = `
                             <div class="flex flex-wrap items-center gap-4 mb-8 p-5 bg-teal-50/70 border border-teal-100/60 rounded-xl">
                                 ${targetArticle.date ? `
@@ -1551,7 +1678,7 @@
 
                     const metaBannerEl = document.getElementById('reader-metadata-banner');
                     if (targetArticle.date || targetArticle.signature) {
-                        const authorUrl = targetArticle.signature ? getAuthorProfileUrl(targetArticle.signature) : '';
+                        const authorUrl = targetArticle.signature ? getAuthorProfileUrl(targetArticle.signature, targetArticle) : '';
                         metaBannerEl.innerHTML = `
                             <div class="flex flex-wrap items-center gap-4 mb-8 p-5 bg-teal-50/70 border border-teal-100/60 rounded-xl">
                                 ${targetArticle.date ? `
@@ -1654,7 +1781,6 @@
             const articleParam = urlParams.get('article');
             if (articleParam) { currentArticleKey = articleParam.trim(); }
 
-            // Programmatically attach iframe load handler for comment submissions
             const commentIframe = document.getElementById('comment_submit_target');
             if (commentIframe) {
                 commentIframe.addEventListener('load', handleCommentSubmissionCallback);
